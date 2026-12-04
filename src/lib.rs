@@ -118,11 +118,13 @@ pub mod basins;
 pub mod bat_library;
 pub mod bias;
 pub mod coordinate_set;
+pub mod ksg;
 // Reproduces the original Python implementation bit for bit, for comparison
 // with historical results. A developer tool, kept out of the user docs; the
 // CLI reaches it through the undocumented --legacy flag.
 #[doc(hidden)]
 pub mod legacy;
+pub mod partition;
 pub mod pyo3_api;
 pub mod quasi_harmonic;
 pub mod split;

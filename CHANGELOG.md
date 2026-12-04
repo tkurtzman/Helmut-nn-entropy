@@ -6,6 +6,41 @@ change the API or the default estimates.
 
 ## [Unreleased]
 
+- **Hard-soft cross terms are now included by default, estimated with KSG**
+  (`molentropy::ksg`, `Coupling::Ksg`, `--coupling ksg`, `--cross-terms
+  ksg|nn|drop`, `--ksg-k N`). The Kraskov-Stogbauer-Grassberger estimator uses
+  one length scale per point for all three terms of each pair's mutual
+  information, so the leading finite-sample bias cancels by construction.
+  Measured over 69 to 135 hard-soft pairs at 25,000 frames, a shuffled
+  surrogate with every hard-soft dependence destroyed returns -0.04 to +0.03
+  nats from KSG against -0.75 to +0.70 nats from the difference-of-entropies
+  form, so no further low-data correction is needed. The cross terms are
+  0.10 to 0.18 kcal/mol of real, reproducible coupling per state; they largely
+  cancel between two end states of a transformation, but a per-state entropy
+  and every per-atom share taken from it are wrong without them.
+  `--cross-terms drop` restores the previous behavior. **This changes the
+  default estimate:** `SplitOptions::new` previously used Gaussian coupling.
+- **State-symmetric partition by mean resultant length**
+  (`molentropy::partition`, `--soft r`, `--r-cutoff`, `--r-floor`): soft iff
+  `R = |<exp(i phi)>|` is below 0.90 in *every* state given, with `R` below
+  0.40 in any one state forcing soft. Only primary torsions are eligible. A
+  torsion the states disagree about is reported as migrating and made hard.
+- **Several end states in one run** (`--state TOP TRAJ`, repeatable, with
+  `--temperature K`): the partition is taken across every state given and then
+  applied unchanged to each, which is the only way the rule "soft in every end
+  state" can be honored. States are read in end-state pairs, so six states are
+  three replicates; each pair's `-T dS` is reported with the mean and the
+  standard error over the replicates. Deriving the partition per run instead
+  lets a torsion be soft in one replicate and hard in another, which on
+  alanine dipeptide moves the answer from 12.560 +- 0.156 to 12.903 +- 0.497.
+- **`--standard`**, the adopted protocol in one flag: split estimator,
+  canonical tree, `--bonds tree-unconstrained`, phase angles, `--soft r`,
+  NN MIE-2 soft, QH-MIE2 hard, KSG cross terms, the Jacobian, and no bias
+  correction. Anything given explicitly still wins, so `--standard
+  --cross-terms drop` is the standard without the cross terms.
+- **`--bqh`**: Boltzmann quasi-harmonic for the hard block when a split is
+  being run, and whole-molecule BQH otherwise.
+
 - Constrained-coordinate detection (`--drop-constrained`,
   `drop_constrained=True` in `load_system`,
   `CoordinateOptions::drop_constrained`): drops every bond and angle that the

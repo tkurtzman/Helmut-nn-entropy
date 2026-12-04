@@ -5,6 +5,8 @@ use molentropy::bat_library::{
     BondSet, CoordinateOptions, Geometry, InternalCoordinates, TreeRule,
 };
 use molentropy::bias::BiasCorrection;
+use molentropy::ksg::DEFAULT_K as KSG_DEFAULT_K;
+use molentropy::partition::{PartitionOptions, partition};
 use molentropy::coordinate_set::CoordinateSet;
 use molentropy::legacy::legacy_entropy;
 use molentropy::quasi_harmonic::{
@@ -36,7 +38,38 @@ enum CouplingFlag {
     Gaussian,
     States,
     CrossNn,
+    Ksg,
     None,
+}
+
+/// One end state of the transformation: its own topology and trajectory.
+///
+/// The partition is taken across every state given, so a replicate's two end
+/// states and a second replicate's two end states are four states here.
+struct StateInput {
+    topology: std::path::PathBuf,
+    trajectory: std::path::PathBuf,
+}
+
+impl StateInput {
+    /// "rep1/lam_00", the two directories above the trajectory file.
+    ///
+    /// A ladder lays its states out as `<replicate>/<window>/prod.nc`, so those
+    /// two names are what tells six states apart; the file name is the same in
+    /// every one of them and is dropped.
+    fn label(&self) -> String {
+        let name = |path: Option<&Path>| -> Option<String> {
+            path?
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        };
+        let window = self.trajectory.parent();
+        match (name(window), name(window.and_then(Path::parent))) {
+            (Some(window), Some(replicate)) => format!("{replicate}/{window}"),
+            (Some(window), None) => window,
+            _ => self.trajectory.display().to_string(),
+        }
+    }
 }
 
 /// A soft or state-defining set: from topology (or detection), or a list.
@@ -44,6 +77,9 @@ enum CouplingFlag {
 enum CoordinateChoice {
     Topology,
     Detect,
+    /// The state-symmetric rule of [`molentropy::partition`]: soft iff the mean
+    /// resultant length is below the cutoff in every state given.
+    Resultant,
     /// Coordinate numbers counted from 1, as printed by --per-coordinate.
     List(Vec<usize>),
 }
@@ -94,6 +130,9 @@ fn coordinate_choice(
     if raw == "detect" && flag == "--soft" {
         return CoordinateChoice::Detect;
     }
+    if raw == "r" && flag == "--soft" {
+        return CoordinateChoice::Resultant;
+    }
     let numbers: Option<Vec<usize>> = raw
         .split(',')
         .map(|part| part.trim().parse::<usize>().ok().filter(|&n| n >= 1))
@@ -117,11 +156,36 @@ fn flag_value<T: std::str::FromStr>(args: &[String], i: usize) -> T {
         .unwrap_or_else(|_| fail(format!("invalid {flag} value: {raw}")))
 }
 
+
+/// Boltzmann's constant in kcal/mol/K, as used throughout this project.
+const GAS_CONSTANT: f64 = 0.001_987_204;
+
+/// The coordinates of one state, built from its own topology and trajectory.
+fn build_state(
+    topology: &Path,
+    trajectory: &Path,
+    options: CoordinateOptions,
+    torsions_only: bool,
+    stop: Option<usize>,
+) -> CoordinateSet {
+    let mut generated = InternalCoordinates::with_options(topology, options)
+        .unwrap_or_else(|err| fail(format!("Cannot read topology {}: {err}", topology.display())));
+    generated
+        .calculate_internal_coords(trajectory, stop.unwrap_or(usize::MAX), torsions_only)
+        .unwrap_or_else(|err| {
+            fail(format!(
+                "Cannot read trajectory {}: {err}",
+                trajectory.display()
+            ))
+        });
+    CoordinateSet::from_internal(generated, options)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         fail(format!(
-            "Usage: {} <path_to_parm7> <path_to_nc> [--torsions-only] [--no-periodic] [--exact-constant] [--start N] [--stop N] [--stride N] [--mie-order 1|2|3|4] [--theiler-window W] [--tree-bonds] [--bonds heavy|tree|tree-unconstrained] [--tree mass|canonical] [--drop-constrained] [--no-phase-angles] [--jacobian] [--estimator nn|qh|bqh|split] [--histogram-bins N] [--periodic-correlation complex|centered] [--per-coordinate] [--mutual-information] [--soft topology|detect|LIST] [--soft-estimator mie|mist|network|joint] [--network-parents N] [--hard-estimator qh|bqh|qh-mie1|qh-mie2] [--coupling gaussian|states|nn|none] [--soft-features complex|cossin|harmonics] [--harmonics N] [--state-torsions auto|LIST] [--min-state-frames N] [--write-coordinates PREFIX] [--coordinate-format npy|tsv]\n   or: {0} <path_to_bat> <path_to_values> --from-coordinates [estimator flags]",
+            "Usage: {} <path_to_parm7> <path_to_nc> [--torsions-only] [--no-periodic] [--exact-constant] [--start N] [--stop N] [--stride N] [--mie-order 1|2|3|4] [--theiler-window W] [--tree-bonds] [--bonds heavy|tree|tree-unconstrained] [--tree mass|canonical] [--drop-constrained] [--no-phase-angles] [--jacobian] [--standard] [--bqh] [--estimator nn|qh|bqh|split] [--histogram-bins N] [--periodic-correlation complex|centered] [--per-coordinate] [--mutual-information] [--soft topology|detect|r|LIST] [--soft-estimator mie|mist|network|joint] [--network-parents N] [--hard-estimator qh|bqh|qh-mie1|qh-mie2] [--coupling ksg|gaussian|states|nn|none] [--cross-terms ksg|nn|drop] [--ksg-k N] [--soft-features complex|cossin|harmonics] [--harmonics N] [--state-torsions auto|LIST] [--min-state-frames N] [--state TOP TRAJ ...] [--temperature K] [--r-cutoff R] [--r-floor R] [--write-coordinates PREFIX] [--coordinate-format npy|tsv]\n   or: {0} <path_to_bat> <path_to_values> --from-coordinates [estimator flags]",
             args[0]
         ));
     }
@@ -153,6 +217,14 @@ fn main() {
     let mut network_parents: Option<usize> = None;
     let mut hard_estimator: Option<HardEstimator> = None;
     let mut coupling: Option<CouplingFlag> = None;
+    let mut ksg_k: Option<usize> = None;
+    // Extra end states for the multi-state mode, beyond the positional pair.
+    let mut extra_states: Vec<StateInput> = Vec::new();
+    let mut temperature: Option<f64> = None;
+    let mut partition_cutoff: Option<f64> = None;
+    let mut partition_floor: Option<f64> = None;
+    let mut standard = false;
+    let mut bqh_hard_switch = false;
     let mut soft_features: Option<SoftFeatures> = None;
     let mut harmonics: Option<usize> = None;
     let mut state_torsions: Option<CoordinateChoice> = None;
@@ -331,6 +403,7 @@ fn main() {
                     &args,
                     i,
                     &[
+                        ("ksg", CouplingFlag::Ksg),
                         ("gaussian", CouplingFlag::Gaussian),
                         ("states", CouplingFlag::States),
                         ("nn", CouplingFlag::CrossNn),
@@ -338,6 +411,54 @@ fn main() {
                     ],
                 ));
                 i += 2;
+            }
+            // Says what it does rather than how: the two that matter are
+            // keeping the hard-soft cross terms and dropping them.
+            "--cross-terms" => {
+                coupling = Some(flag_choice(
+                    &args,
+                    i,
+                    &[
+                        ("ksg", CouplingFlag::Ksg),
+                        ("nn", CouplingFlag::CrossNn),
+                        ("drop", CouplingFlag::None),
+                    ],
+                ));
+                i += 2;
+            }
+            "--ksg-k" => {
+                ksg_k = Some(flag_value(&args, i));
+                i += 2;
+            }
+            "--state" => {
+                if i + 2 >= args.len() {
+                    fail("--state requires a topology and a trajectory");
+                }
+                extra_states.push(StateInput {
+                    topology: std::path::PathBuf::from(&args[i + 1]),
+                    trajectory: std::path::PathBuf::from(&args[i + 2]),
+                });
+                i += 3;
+            }
+            "--temperature" => {
+                temperature = Some(flag_value(&args, i));
+                i += 2;
+            }
+            "--r-cutoff" => {
+                partition_cutoff = Some(flag_value(&args, i));
+                i += 2;
+            }
+            "--r-floor" => {
+                partition_floor = Some(flag_value(&args, i));
+                i += 2;
+            }
+            "--standard" => {
+                standard = true;
+                i += 1;
+            }
+            "--bqh" => {
+                bqh_hard_switch = true;
+                i += 1;
             }
             "--soft-features" => {
                 soft_features = Some(flag_choice(
@@ -406,8 +527,38 @@ fn main() {
             }
         }
     }
+    // The adopted standard, in one flag. Each piece is still settable on its
+    // own, and anything given explicitly wins, so --standard --cross-terms drop
+    // is the standard with the cross terms dropped.
+    if standard {
+        estimator = Estimator::Split;
+        tree_rule = tree_rule.or(Some(TreeRule::Canonical));
+        bond_set = bond_set.or(Some(BondSet::TreeUnconstrained));
+        phase_angles = phase_angles.or(Some(true));
+        soft = soft.or(Some(CoordinateChoice::Resultant));
+        soft_estimator = soft_estimator.or(Some(SoftEstimator::NearestNeighborMie { order: 2 }));
+        hard_estimator = hard_estimator.or(Some(HardEstimator::QuasiHarmonicMie2));
+        coupling = coupling.or(Some(CouplingFlag::Ksg));
+        bias_correction = bias_correction.or(Some(BiasCorrection::None));
+        jacobian = true;
+    }
+    // --bqh swaps the hard block's Gaussian for BQH inside the split, and
+    // selects whole-molecule BQH when no split is being run.
+    if bqh_hard_switch {
+        if estimator == Estimator::Split {
+            if hard_estimator.is_some_and(|e| e != HardEstimator::BoltzmannQuasiHarmonic) {
+                fail("--bqh and --hard-estimator disagree; pass one or the other");
+            }
+            hard_estimator = Some(HardEstimator::BoltzmannQuasiHarmonic);
+        } else {
+            estimator = Estimator::BoltzmannQuasiHarmonic;
+        }
+    }
     if !(1..=4).contains(&mie_order) {
         fail("--mie-order must be 1, 2, 3, or 4");
+    }
+    if ksg_k == Some(0) {
+        fail("--ksg-k must be at least 1");
     }
     if stride == 0 {
         fail("--stride must be at least 1");
@@ -483,7 +634,10 @@ fn main() {
     if periodic_correlation.is_some() && estimator == Estimator::NearestNeighbor {
         fail("--periodic-correlation applies only to --estimator qh, bqh or split");
     }
-    let coupling_flag = coupling.unwrap_or(CouplingFlag::Gaussian);
+    let coupling_flag = coupling.unwrap_or(CouplingFlag::Ksg);
+    if ksg_k.is_some() && coupling_flag != CouplingFlag::Ksg {
+        fail("--ksg-k applies only to --coupling ksg (the default) or --cross-terms ksg");
+    }
     if (soft_features.is_some() || harmonics.is_some()) && coupling_flag != CouplingFlag::Gaussian {
         fail("--soft-features and --harmonics apply only to --coupling gaussian");
     }
@@ -545,6 +699,268 @@ fn main() {
 
     // Either the coordinates this crate generates from Cartesian frames, or a
     // set some other program wrote out. From here on they are the same thing.
+    let coordinate_options = CoordinateOptions {
+        bonds,
+        tree: tree_rule.unwrap_or_default(),
+        // The original Python implementation used the raw torsions.
+        phase_angles: phase_angles.unwrap_or(!legacy),
+        drop_constrained,
+        geometry: if legacy {
+            Geometry::Legacy
+        } else {
+            Geometry::Standard
+        },
+    };
+
+    // Several end states in one run: the partition is taken across all of them
+    // and then applied unchanged to each, which is the only way the rule "soft
+    // in EVERY end state" can be honored. Doing it per run instead lets a
+    // torsion be soft in one replicate and hard in another.
+    if !extra_states.is_empty() {
+        if from_coordinates {
+            fail("--state builds coordinates from a topology, which --from-coordinates reads from a file instead");
+        }
+        if estimator != Estimator::Split {
+            fail("--state applies only to --estimator split, which --standard selects");
+        }
+        let inputs: Vec<StateInput> = std::iter::once(StateInput {
+            topology: top_path.to_path_buf(),
+            trajectory: traj_path.to_path_buf(),
+        })
+        .chain(extra_states)
+        .collect();
+        let sets: Vec<CoordinateSet> = inputs
+            .iter()
+            .map(|state| {
+                build_state(
+                    &state.topology,
+                    &state.trajectory,
+                    coordinate_options,
+                    torsions_only,
+                    stop,
+                )
+            })
+            .collect();
+        let start = start.unwrap_or(0);
+        let data: Vec<Vec<Vec<f64>>> = sets
+            .iter()
+            .zip(&inputs)
+            .map(|(set, state)| {
+                set.columns(start, stride).unwrap_or_else(|err| {
+                    fail(format!("Cannot select frames for {}: {err}", state.label()))
+                })
+            })
+            .collect();
+        let kinds = sets[0].coordinate_kinds();
+        for (set, state) in sets.iter().zip(&inputs).skip(1) {
+            if set.coordinate_kinds() != kinds {
+                fail(format!(
+                    "{} has a different coordinate set from the first state: the states must share a topology's connectivity and tree",
+                    state.label()
+                ));
+            }
+        }
+        let partition_options = PartitionOptions {
+            cutoff: partition_cutoff.unwrap_or(molentropy::partition::DEFAULT_CUTOFF),
+            floor: partition_floor.unwrap_or(molentropy::partition::DEFAULT_FLOOR),
+        };
+        let borrowed: Vec<&[Vec<f64>]> = data.iter().map(|d| d.as_slice()).collect();
+        let found = or_fail(
+            partition(&borrowed, &kinds, &partition_options),
+            "Partition failed",
+        );
+
+        let atoms = sets[0].coordinate_atoms();
+        println!(
+            "States = {}",
+            inputs
+                .iter()
+                .map(StateInput::label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!(
+            "Coordinates = {}, frames per state = {}",
+            sets[0].dim,
+            data.iter()
+                .map(|d| d[0].len().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        println!(
+            "Partition rule = R < {} in every state, R < {} in any state",
+            partition_options.cutoff, partition_options.floor
+        );
+        println!(
+            "coordinate\tatoms\t{}\tclass",
+            inputs
+                .iter()
+                .map(|s| format!("R({})", s.label()))
+                .collect::<Vec<_>>()
+                .join("\t")
+        );
+        for candidate in &found.candidates {
+            let named = atoms[candidate.coordinate]
+                .iter()
+                .map(|a| (a + 1).to_string())
+                .collect::<Vec<_>>()
+                .join("-");
+            let values = candidate
+                .resultants
+                .iter()
+                .map(|r| format!("{r:.4}"))
+                .collect::<Vec<_>>()
+                .join("\t");
+            println!(
+                "{}\t{named}\t{values}\t{}",
+                candidate.coordinate + 1,
+                candidate.verdict.name()
+            );
+        }
+        let numbers = |indices: &[usize]| {
+            indices
+                .iter()
+                .map(|i| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        println!("Soft coordinates = {}", numbers(&found.soft));
+        if !found.migrating().is_empty() {
+            println!(
+                "Migrating (soft in some states, hard here) = {}",
+                numbers(&found.migrating())
+            );
+        }
+        if found.soft.len() > LARGE_SOFT_SET {
+            eprintln!("Warning: {}", large_soft_set_warning(found.soft.len()));
+        }
+
+        let mut settings = SplitOptions::new(SoftSelection::Indices(&found.soft));
+        settings.soft_estimator = match soft_estimator {
+            Some(SoftEstimator::BayesianNetwork { .. }) => SoftEstimator::BayesianNetwork {
+                parents: network_parents.unwrap_or(DEFAULT_NETWORK_PARENTS),
+            },
+            Some(SoftEstimator::NearestNeighborMie { .. }) | None => {
+                SoftEstimator::NearestNeighborMie { order: mie_order }
+            }
+            Some(other) => other,
+        };
+        if let Some(hard) = hard_estimator {
+            settings.hard_estimator = hard;
+        }
+        settings.hard.bias = bias_correction.unwrap_or_default();
+        settings.hard.marginals = match histogram_bins {
+            Some(bins) => MarginalEstimator::Histogram { bins },
+            None => MarginalEstimator::NearestNeighbor,
+        };
+        if let Some(periodic) = periodic_correlation {
+            settings.hard.periodic = periodic;
+        }
+        settings.coupling = match coupling_flag {
+            CouplingFlag::Ksg => Coupling::Ksg {
+                k: ksg_k.unwrap_or(KSG_DEFAULT_K),
+            },
+            CouplingFlag::CrossNn => Coupling::NearestNeighborMie,
+            CouplingFlag::None => Coupling::None,
+            CouplingFlag::Gaussian => Coupling::Gaussian {
+                features: match (soft_features, harmonics) {
+                    (Some(SoftFeatures::Harmonics(_)) | None, Some(count)) => {
+                        SoftFeatures::Harmonics(count)
+                    }
+                    (features, _) => features.unwrap_or_default(),
+                },
+            },
+            CouplingFlag::States => {
+                fail("--coupling states redefines the hard set per conformational state, which cannot be held fixed across end states; use ksg, nn or none")
+            }
+        };
+
+        println!("state\tsoft\thard\tcoupling\tmean_ln_J\ttotal");
+        let mut totals = Vec::with_capacity(sets.len());
+        for ((set, state), columns) in sets.iter().zip(&inputs).zip(&data) {
+            let used = columns[0].len();
+            let metrics = if no_periodic {
+                vec![CoordinateMetric::Linear; set.dim]
+            } else {
+                set.coordinate_metrics()
+            };
+            let options = EntropyOptions {
+                metrics: Some(&metrics),
+                constant: if exact_constant {
+                    FiniteSampleConstant::Exact
+                } else {
+                    FiniteSampleConstant::Asymptotic
+                },
+                theiler_window,
+            };
+            let result = or_fail(
+                estimate_split_entropy(columns, used, &settings, &options),
+                &format!("Entropy calculation failed for {}", state.label()),
+            );
+            // The Jacobian belongs to the state's own geometry, so it is taken
+            // over the same frames the entropy used.
+            let log_jacobian = set.log_jacobian().unwrap_or_else(|err| {
+                fail(format!(
+                    "Cannot compute the Jacobian for {}: {err}; -T dS needs a tree bond set",
+                    state.label()
+                ))
+            });
+            let mean_ln_j =
+                log_jacobian.iter().skip(start).step_by(stride).sum::<f64>() / used as f64;
+            let total = result.total + mean_ln_j;
+            println!(
+                "{}\t{}\t{}\t{}\t{mean_ln_j}\t{total}",
+                state.label(),
+                result.soft,
+                result.hard,
+                result.coupling
+            );
+            totals.push(total);
+        }
+        // States are given in end-state pairs, so consecutive pairs are the
+        // transformations: with six states that is three replicates, each
+        // measured with the one partition taken across all six.
+        let temperature = temperature.unwrap_or(300.0);
+        if totals.len() % 2 == 0 {
+            let differences: Vec<f64> = totals
+                .chunks_exact(2)
+                .map(|pair| GAS_CONSTANT * temperature * (pair[0] - pair[1]))
+                .collect();
+            println!("pair\tminus_T_dS");
+            for (states, value) in inputs.chunks_exact(2).zip(&differences) {
+                println!("{} -> {}\t{value}", states[0].label(), states[1].label());
+            }
+            if differences.len() > 1 {
+                let n = differences.len() as f64;
+                let mean = differences.iter().sum::<f64>() / n;
+                // Standard error of the mean over the replicates, which is the
+                // error to quote: it sees the run-to-run variance that an
+                // estimator's own analytic error does not.
+                let variance =
+                    differences.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / (n - 1.0);
+                println!(
+                    "-T dS = {mean} +- {} kcal/mol at {temperature} K ({} pairs)",
+                    (variance / n).sqrt(),
+                    differences.len()
+                );
+            } else {
+                println!("-T dS = {} kcal/mol at {temperature} K", differences[0]);
+            }
+        } else {
+            eprintln!(
+                "Warning: {} states is not a whole number of end-state pairs, so -T dS is taken between the first and the last",
+                totals.len()
+            );
+            println!(
+                "-T dS ({} -> {}) = {} kcal/mol at {temperature} K",
+                inputs[0].label(),
+                inputs.last().unwrap().label(),
+                GAS_CONSTANT * temperature * (totals[0] - totals.last().unwrap())
+            );
+        }
+        return;
+    }
+
     let internal = if from_coordinates {
         let mut set = CoordinateSet::read(top_path, Some(traj_path)).unwrap_or_else(|err| {
             fail(format!("Cannot read the coordinate set: {err}"));
@@ -554,18 +970,6 @@ fn main() {
         }
         set
     } else {
-        let coordinate_options = CoordinateOptions {
-            bonds,
-            tree: tree_rule.unwrap_or_default(),
-            // The original Python implementation used the raw torsions.
-            phase_angles: phase_angles.unwrap_or(!legacy),
-            drop_constrained,
-            geometry: if legacy {
-                Geometry::Legacy
-            } else {
-                Geometry::Standard
-            },
-        };
         let mut generated = InternalCoordinates::with_options(top_path, coordinate_options)
             .unwrap_or_else(|err| {
                 fail(format!(
@@ -673,9 +1077,34 @@ fn main() {
                 }
                 _ => None,
             };
-            let mut settings = SplitOptions::new(match (&soft, &soft_list) {
-                (_, Some(list)) => SoftSelection::Indices(list),
-                (Some(CoordinateChoice::Detect), _) => SoftSelection::Detect { candidates: None },
+            // One state, so the rule has one state to agree with itself about.
+            // --state is how a real end-state partition is taken; this is here
+            // so --standard behaves the same way on a single trajectory.
+            let resultant_soft = matches!(soft, Some(CoordinateChoice::Resultant)).then(|| {
+                let options = PartitionOptions {
+                    cutoff: partition_cutoff.unwrap_or(molentropy::partition::DEFAULT_CUTOFF),
+                    floor: partition_floor.unwrap_or(molentropy::partition::DEFAULT_FLOOR),
+                };
+                let found = or_fail(
+                    partition(&[one_d_data.as_slice()], &kinds, &options),
+                    "Partition failed",
+                );
+                for candidate in &found.candidates {
+                    println!(
+                        "R\t{}\t{:.4}\t{}",
+                        candidate.coordinate + 1,
+                        candidate.resultants[0],
+                        candidate.verdict.name()
+                    );
+                }
+                found.soft
+            });
+            let mut settings = SplitOptions::new(match (&soft, &soft_list, &resultant_soft) {
+                (_, _, Some(list)) => SoftSelection::Indices(list),
+                (_, Some(list), _) => SoftSelection::Indices(list),
+                (Some(CoordinateChoice::Detect), _, _) => {
+                    SoftSelection::Detect { candidates: None }
+                }
                 _ => SoftSelection::Indices(&topology_soft),
             });
             if let Some(estimator) = soft_estimator {
@@ -711,6 +1140,9 @@ fn main() {
                 },
                 CouplingFlag::None => Coupling::None,
                 CouplingFlag::CrossNn => Coupling::NearestNeighborMie,
+                CouplingFlag::Ksg => Coupling::Ksg {
+                    k: ksg_k.unwrap_or(KSG_DEFAULT_K),
+                },
                 CouplingFlag::States => Coupling::PerState(StateOptions {
                     definition: StateDefinition::Detected {
                         defining: defining.as_deref(),

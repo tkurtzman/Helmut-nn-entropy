@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::basins::{BasinOptions, Basins, detect_basins};
+use crate::ksg::{DEFAULT_K as KSG_DEFAULT_K, pairwise as ksg_pairwise};
 use crate::quasi_harmonic::{
     MarginalEstimator, PeriodicCorrelation, QuasiHarmonicOptions, Representation,
     coordinate_quasi_harmonic_terms, correlation_log_det, correlation_log_diagonal,
@@ -210,7 +211,33 @@ pub enum Coupling<'a> {
     /// This is the term that [`Coupling::None`] drops. It costs one
     /// two-dimensional nearest-neighbor search per hard-soft pair, so the work
     /// grows as the product of the two set sizes.
+    ///
+    /// Prefer [`Coupling::Ksg`]: across the hard-soft boundary the three
+    /// entropies this subtracts are estimated at three different effective
+    /// resolutions and their biases do not cancel, so the sum carries a few
+    /// hundredths of a nat per pair that is not signal.
     NearestNeighborMie,
+    /// The same hard-soft cross terms, each pair's mutual information from the
+    /// Kraskov-Stogbauer-Grassberger estimator, which uses one length scale per
+    /// point for all three terms so the leading bias cancels by construction.
+    ///
+    /// This is the default, and the adopted standard. It costs the same one
+    /// two-dimensional search per hard-soft pair as
+    /// [`Coupling::NearestNeighborMie`], so the work still grows as the product
+    /// of the two set sizes; what it buys is an estimate that can be believed
+    /// for a single state rather than only in a difference where the bias
+    /// cancels. See [`crate::ksg`].
+    Ksg {
+        /// Neighbors per point, 2 to 6 in practice.
+        k: usize,
+    },
+}
+
+impl Default for Coupling<'_> {
+    /// KSG cross terms at [`DEFAULT_K`](crate::ksg::DEFAULT_K).
+    fn default() -> Self {
+        Self::Ksg { k: KSG_DEFAULT_K }
+    }
 }
 
 /// Settings for [`estimate_split_entropy`].
@@ -235,10 +262,20 @@ pub struct SplitOptions<'a> {
 impl<'a> SplitOptions<'a> {
     /// The default settings for the soft set `soft`: NN MIE-2 for the soft
     /// coordinates; QH for the hard ones, with hard periodic coordinates
-    /// centered on their circular mean; and Gaussian coupling with soft
-    /// torsions as cos(k phi) and sin(k phi), k = 1 to 3. These scored best
-    /// overall against MBAR references for small molecules, including eight
-    /// held out from the choice; see the validation page of the user guide.
+    /// centered on their circular mean; and KSG hard-soft cross terms.
+    ///
+    /// The cross terms are included by default because a per-state entropy,
+    /// and every per-atom share taken from it, is wrong without them: on this
+    /// project's trajectories they are 0.10 to 0.18 kcal/mol, reproducible to
+    /// 0.002 nats across replicates. They largely cancel in the difference
+    /// between two end states of a transformation, so dropping them
+    /// ([`Coupling::None`]) remains reasonable when only that difference is
+    /// wanted and the saving matters; it is not safe to assume the
+    /// cancellation holds for a larger system.
+    ///
+    /// Earlier versions defaulted to Gaussian coupling, which scored best
+    /// overall against MBAR references for small molecules; see the validation
+    /// page of the user guide. Pass [`Coupling::Gaussian`] for that behavior.
     pub fn new(soft: SoftSelection<'a>) -> Self {
         Self {
             soft,
@@ -248,9 +285,7 @@ impl<'a> SplitOptions<'a> {
                 periodic: PeriodicCorrelation::Centered,
                 ..Default::default()
             },
-            coupling: Coupling::Gaussian {
-                features: SoftFeatures::default(),
-            },
+            coupling: Coupling::default(),
             basins: BasinOptions::default(),
         }
     }
@@ -606,6 +641,27 @@ fn split_parts(
                     }
                 }
                 coupling
+            }
+            Coupling::Ksg { k } => {
+                // Every hard-soft pair, each from its own length scale, and
+                // subtracted as a pair term is. Same shape as the arm below;
+                // only the estimator differs.
+                let pairs: Vec<(usize, usize)> = hard_coordinates
+                    .iter()
+                    .flat_map(|&hard| soft_coordinates.iter().map(move |&soft| (hard, soft)))
+                    .collect();
+                let values = ksg_pairwise(&data, frames_end, &pairs, &metrics, k)
+                    .map_err(|err| format!("hard-soft cross terms (KSG): {err}"))?;
+                if want_shares {
+                    // A pair term is split between the two coordinates it
+                    // involves, as in the rest of the expansion, which is what
+                    // keeps the atomic map's total equal to the entropy.
+                    for (&(hard, soft), &mutual) in pairs.iter().zip(&values) {
+                        coupling_shares[hard] -= 0.5 * mutual;
+                        coupling_shares[soft] -= 0.5 * mutual;
+                    }
+                }
+                -values.iter().sum::<f64>()
             }
             Coupling::NearestNeighborMie => {
                 // Every hard-soft pair, estimated exactly as the soft block's

@@ -17,6 +17,7 @@ use molentropy::split::{
     Coupling, DEFAULT_HARMONICS, HardEstimator, SoftEstimator, SoftFeatures, SoftSelection,
     SplitOptions, StateDefinition, StateOptions, estimate_split_entropy,
 };
+use molentropy::ksg::DEFAULT_K as KSG_DEFAULT_K;
 use molentropy::{
     CoordinateMetric, EntropyOptions, MAX_JOINT_DIMENSION, calculate_entropy,
     estimate_joint_entropy, estimate_mist_entropy, estimate_network_entropy,
@@ -312,11 +313,21 @@ fn cos_sin_features_catch_a_trans_gauche_dependence_that_complex_ones_miss() {
 }
 
 #[test]
-fn the_default_coupling_takes_three_harmonics_of_each_soft_torsion() {
+fn the_default_coupling_is_ksg_cross_terms() {
+    // Changed 2026-12-04: the cross terms are included by default, because a
+    // per-state entropy and every per-atom share taken from it are wrong
+    // without them. Gaussian coupling was the previous default.
     let settings = SplitOptions::new(SoftSelection::Indices(&[]));
+    assert_eq!(settings.coupling, Coupling::Ksg { k: KSG_DEFAULT_K });
+}
+
+#[test]
+fn gaussian_coupling_still_takes_three_harmonics_of_each_soft_torsion() {
     assert_eq!(DEFAULT_HARMONICS, 3);
     assert_eq!(
-        settings.coupling,
+        Coupling::Gaussian {
+            features: SoftFeatures::default()
+        },
         Coupling::Gaussian {
             features: SoftFeatures::Harmonics(3)
         }
@@ -1044,6 +1055,8 @@ mod cli {
                 "split",
                 "--soft-estimator",
                 "mist",
+                "--coupling",
+                "gaussian",
                 "--harmonics",
                 "2",
             ],
@@ -1084,7 +1097,14 @@ mod cli {
         let cos_sin = lines(&run(
             &top,
             &traj,
-            &["--estimator", "split", "--soft-features", "cossin"],
+            &[
+                "--estimator",
+                "split",
+                "--coupling",
+                "gaussian",
+                "--soft-features",
+                "cossin",
+            ],
         ));
         let expected = library(&top, &traj, |settings, _| {
             settings.coupling = Coupling::Gaussian {
@@ -1110,6 +1130,8 @@ mod cli {
                 "--estimator",
                 "split",
                 "--per-coordinate",
+                "--coupling",
+                "gaussian",
                 "--soft-features",
                 "cossin",
             ],
@@ -1244,6 +1266,8 @@ mod cli {
                 &[
                     "--estimator",
                     "split",
+                    "--coupling",
+                    "gaussian",
                     "--soft-features",
                     "cossin",
                     "--harmonics",
@@ -1252,7 +1276,18 @@ mod cli {
                 "--harmonics applies only to --soft-features harmonics",
             ),
             (
-                &["--estimator", "split", "--harmonics", "0"][..],
+                &["--estimator", "split", "--ksg-k", "4", "--coupling", "none"][..],
+                "--ksg-k applies only to --coupling ksg",
+            ),
+            (
+                &[
+                    "--estimator",
+                    "split",
+                    "--coupling",
+                    "gaussian",
+                    "--harmonics",
+                    "0",
+                ][..],
                 "--harmonics must be at least 1",
             ),
             (
@@ -1316,7 +1351,7 @@ mod cli {
             ),
             (
                 &["--estimator", "split", "--coupling", "maybe"][..],
-                "--coupling must be one of gaussian, states, nn, none",
+                "--coupling must be one of ksg, gaussian, states, nn, none",
             ),
         ] {
             let output = run(&top, &traj, args);

@@ -527,6 +527,10 @@ fn main() {
             }
         }
     }
+    // Which of the preset's pieces the command line set for itself. Checked
+    // before --standard fills the rest in, so that --standard --bqh is the
+    // standard with a BQH hard block rather than a contradiction.
+    let hard_estimator_given = hard_estimator.is_some();
     // The adopted standard, in one flag. Each piece is still settable on its
     // own, and anything given explicitly wins, so --standard --cross-terms drop
     // is the standard with the cross terms dropped.
@@ -546,7 +550,9 @@ fn main() {
     // selects whole-molecule BQH when no split is being run.
     if bqh_hard_switch {
         if estimator == Estimator::Split {
-            if hard_estimator.is_some_and(|e| e != HardEstimator::BoltzmannQuasiHarmonic) {
+            if hard_estimator_given
+                && hard_estimator != Some(HardEstimator::BoltzmannQuasiHarmonic)
+            {
                 fail("--bqh and --hard-estimator disagree; pass one or the other");
             }
             hard_estimator = Some(HardEstimator::BoltzmannQuasiHarmonic);

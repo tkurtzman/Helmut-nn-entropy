@@ -1045,6 +1045,24 @@ mod cli {
     }
 
     #[test]
+    fn the_standard_preset_accepts_the_bqh_switch() {
+        // --standard fills in a hard estimator of its own, which must not be
+        // mistaken for one the command line asked for: the two together mean
+        // "the standard, with a BQH hard block", not a contradiction.
+        let (top, traj) = chain("cli_standard_bqh");
+        let preset = lines(&run(&top, &traj, &["--standard", "--bqh"]));
+        let spelled = lines(&run(
+            &top,
+            &traj,
+            &["--standard", "--hard-estimator", "bqh"],
+        ));
+        assert_eq!(preset, spelled);
+        // And it really is BQH, not the standard's own QH-MIE2.
+        let default = lines(&run(&top, &traj, &["--standard"]));
+        assert_ne!(preset, default);
+    }
+
+    #[test]
     fn mist_and_harmonics_flags_match_the_library() {
         let (top, traj) = chain("cli_mist");
         let mist = lines(&run(
@@ -1278,6 +1296,10 @@ mod cli {
             (
                 &["--estimator", "split", "--ksg-k", "4", "--coupling", "none"][..],
                 "--ksg-k applies only to --coupling ksg",
+            ),
+            (
+                &["--standard", "--bqh", "--hard-estimator", "qh"][..],
+                "--bqh and --hard-estimator disagree",
             ),
             (
                 &[
